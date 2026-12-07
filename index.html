@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -37,6 +38,18 @@
   #msg{font-size:12.5px;margin-top:6px;color:#52606d;white-space:pre-line}
   .legend{background:#fff;padding:6px 9px;border-radius:6px;box-shadow:0 1px 4px rgba(0,0,0,.3);font-size:12px;line-height:1.5}
   .legend i{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:6px;vertical-align:-1px}
+  .searchbox{width:290px;max-width:calc(100vw - 30px);font:13px system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  .sbrow{display:flex;gap:4px;background:#fff;padding:4px;border-radius:6px;box-shadow:0 1px 5px rgba(0,0,0,.45)}
+  .sbrow input{flex:1;min-width:0;border:1px solid #c4cad3;border-radius:4px;padding:6px 8px;font-size:14px}
+  #qres{background:#fff;margin-top:3px;border-radius:6px;box-shadow:0 1px 5px rgba(0,0,0,.45);max-height:230px;overflow:auto}
+  #qres:empty{display:none}
+  .sr{padding:7px 9px;border-bottom:1px solid #eee;cursor:pointer;font-size:12.5px}
+  .sr:last-child{border-bottom:0}
+  .sr:hover{background:#e8f1fb}
+  .bnd-label{position:absolute;transform:translate(-50%,-50%);white-space:nowrap;font:600 11px system-ui,sans-serif;pointer-events:none;
+    text-shadow:0 0 3px #000,0 0 3px #000,0 0 2px #000}
+  .bnd-county{color:#ffe082;font-size:12px;letter-spacing:.05em;text-transform:uppercase}
+  .bnd-city{color:#80deea}
   @media (max-width:760px){
     body{flex-direction:column-reverse}
     #side{width:100%;min-width:0;height:55vh;border-right:0;border-top:1px solid #d9dde3}
@@ -196,7 +209,8 @@ const fmt = s => s==null ? "–" : s;
 let crossings=[], nextId=1, editingId=null, tempPin=null;
 
 // ---------- map ----------
-const map=L.map("map").setView([39.8,-98.6],4);
+const map=L.map("map",{zoomControl:false}).setView([39.8,-98.6],4);
+L.control.zoom({position:"bottomleft"}).addTo(map);
 const esriAttr="Tiles &copy; Esri";
 const base={
   "Imagery":L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",{attribution:esriAttr,maxZoom:19}),
@@ -206,7 +220,58 @@ const base={
 base["Imagery"].addTo(map);
 map.createPane("labels"); map.getPane("labels").style.zIndex=250; map.getPane("labels").style.pointerEvents="none";
 const labels=L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}",{attribution:esriAttr,maxZoom:19,pane:"labels"}).addTo(map);
-L.control.layers(base,{"Road labels":labels}).addTo(map);
+// ---- boundary layers (US Census TIGERweb), drawn as outlines with name labels for wayfinding ----
+map.createPane("bounds");    map.getPane("bounds").style.zIndex=300;    map.getPane("bounds").style.pointerEvents="none";
+map.createPane("bndlabels"); map.getPane("bndlabels").style.zIndex=350; map.getPane("bndlabels").style.pointerEvents="none";
+const TIGER="https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/";
+function makeBoundary(cfg){
+  const grp=L.featureGroup();
+  let ctrl=null, seq=0, warned=false;
+  async function load(){
+    if(!map.hasLayer(grp)) return;
+    const z=map.getZoom();
+    if(z<cfg.minZoom){ if(ctrl) ctrl.abort(); grp.clearLayers(); return; }
+    const my=++seq; if(ctrl) ctrl.abort(); ctrl=new AbortController();
+    const b=map.getBounds().pad(0.25);
+    const p=new URLSearchParams({where:"1=1",geometry:`${b.getWest()},${b.getSouth()},${b.getEast()},${b.getNorth()}`,
+      geometryType:"esriGeometryEnvelope",inSR:"4326",spatialRel:"esriSpatialRelIntersects",outFields:"*",
+      returnGeometry:"true",outSR:"4326",maxAllowableOffset:String(360/(256*Math.pow(2,z))*1.5),geometryPrecision:"5",f:"geojson"});
+    try{
+      const res=await fetch(cfg.url+"?"+p,{signal:ctrl.signal});
+      const gj=await res.json();
+      if(my!==seq) return;
+      if(!gj.features) throw new Error(gj.error&&gj.error.message||"no features returned");
+      grp.clearLayers();
+      const layer=L.geoJSON(gj,{pane:"bounds",style:()=>cfg.style,interactive:false}).addTo(grp);
+      if(z>=cfg.labelMin && z<=cfg.labelMax){
+        const vb=map.getBounds();
+        layer.eachLayer(l=>{
+          const name=cfg.label(l.feature.properties||{}); if(!name) return;
+          const fb=l.getBounds();       // label sits at the centre of the part of the boundary that is on screen
+          const s=Math.max(fb.getSouth(),vb.getSouth()), n=Math.min(fb.getNorth(),vb.getNorth());
+          const w=Math.max(fb.getWest(),vb.getWest()),   e=Math.min(fb.getEast(),vb.getEast());
+          if(s>=n||w>=e) return;
+          L.marker([(s+n)/2,(w+e)/2],{pane:"bndlabels",interactive:false,keyboard:false,
+            icon:L.divIcon({className:"",html:`<span class="bnd-label ${cfg.cls}">${esc(name)}</span>`,iconSize:[0,0]})}).addTo(grp);
+        });
+      }
+    }catch(err){
+      if(err.name==="AbortError") return;
+      console.warn("Boundary layer failed:",err);
+      if(!warned){ warned=true; if(!$("msg").textContent) setMsg("Could not load "+cfg.name+" boundaries ("+err.message+")."); }
+    }
+  }
+  grp.on("add",load); grp._reload=load;
+  return grp;
+}
+const countyLayer=makeBoundary({name:"county",url:TIGER+"State_County/MapServer/1/query",minZoom:6,labelMin:7,labelMax:13,cls:"bnd-county",
+  style:{color:"#ffd54f",weight:2.5,dashArray:"8 6",opacity:.95,fill:false},label:p=>p.NAME||p.BASENAME});
+const cityLayer=makeBoundary({name:"city",url:TIGER+"Places_CouSub_ConCity_SubMCD/MapServer/4/query",minZoom:9,labelMin:11,labelMax:19,cls:"bnd-city",
+  style:{color:"#4dd0e1",weight:2,opacity:.95,fill:false},label:p=>p.BASENAME||p.NAME});
+L.control.layers(base,{"Road labels":labels,"County boundaries (zoom 6+)":countyLayer,"City boundaries (zoom 9+)":cityLayer}).addTo(map);
+countyLayer.addTo(map); cityLayer.addTo(map);
+let bndTimer=null;
+map.on("moveend",()=>{ clearTimeout(bndTimer); bndTimer=setTimeout(()=>{countyLayer._reload();cityLayer._reload();},350); });
 const group=L.layerGroup().addTo(map);
 const legend=L.control({position:"bottomright"});
 legend.onAdd=()=>{const d=L.DomUtil.create("div","legend");
@@ -227,6 +292,42 @@ $("locBtn").onclick=()=>map.locate({setView:true,maxZoom:17});
   const la=parseFloat($("lat").value), ln=parseFloat($("lng").value);
   if(isFinite(la)&&isFinite(ln)){drawTemp([la,ln]);}
 }));
+
+// ---------- place search (city, state, address, or "lat, lon") ----------
+const SearchCtl=L.Control.extend({
+  options:{position:"topleft"},
+  onAdd(){
+    const d=L.DomUtil.create("div","searchbox");
+    d.innerHTML='<div class="sbrow"><input id="q" type="search" placeholder="Search city, state or address" autocomplete="off"><button id="qbtn" type="button">Go</button></div><div id="qres"></div>';
+    L.DomEvent.disableClickPropagation(d); L.DomEvent.disableScrollPropagation(d);
+    return d;
+  }
+});
+map.addControl(new SearchCtl());
+async function doSearch(){
+  const q=$("q").value.trim(), box=$("qres"); if(!q) return;
+  const m=q.match(/^(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)$/);       // "43.04, -87.91"
+  if(m && Math.abs(+m[1])<=90 && Math.abs(+m[2])<=180){
+    const la=+m[1], ln=+m[2]; box.innerHTML="";
+    map.setView([la,ln],17); drawTemp([la,ln]); $("lat").value=la.toFixed(6); $("lng").value=ln.toFixed(6); updatePreview(); return;
+  }
+  box.innerHTML='<div class="sr">Searching&hellip;</div>';
+  try{
+    const r=await fetch("https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&q="+encodeURIComponent(q));
+    const data=await r.json();
+    if(!data.length){ box.innerHTML='<div class="sr">No matches. Try "City, ST".</div>'; return; }
+    box.innerHTML=data.map((d,i)=>`<div class="sr" data-i="${i}">${esc(d.display_name)}</div>`).join("");
+    box.onclick=e=>{
+      const el=e.target.closest(".sr"); if(!el||el.dataset.i===undefined) return;
+      const d=data[+el.dataset.i], bb=(d.boundingbox||[]).map(Number);
+      if(bb.length===4) map.fitBounds([[bb[0],bb[2]],[bb[1],bb[3]]],{maxZoom:17,padding:[20,20]});
+      else map.setView([+d.lat,+d.lon],14);
+      $("q").value=d.display_name.split(",").slice(0,2).join(",").trim(); box.innerHTML="";
+    };
+  }catch(err){ box.innerHTML='<div class="sr">Search failed ('+esc(err.message)+'). Check your connection.</div>'; }
+}
+$("qbtn").onclick=doSearch;
+$("q").addEventListener("keydown",e=>{ if(e.key==="Enter") doSearch(); if(e.key==="Escape") $("qres").innerHTML=""; });
 
 // ---------- form ----------
 function readForm(){
